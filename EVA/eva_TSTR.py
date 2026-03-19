@@ -1,312 +1,325 @@
 import torch
 import torch.nn as nn
-from torch.utils.data import TensorDataset, DataLoader
-from sklearn.metrics import accuracy_score
-
+from torch.utils.data import DataLoader, TensorDataset, random_split
 import numpy as np
 import pandas as pd
+import os
+from sklearn.metrics import accuracy_score, mean_squared_error
+from sklearn.preprocessing import StandardScaler
+from scipy.stats import wasserstein_distance
+from scipy.linalg import sqrtm
+from dtaidistance import dtw_ndim
+import warnings
+
+warnings.filterwarnings('ignore')
+
+# ==========================================
+# 0. 核心配置 & 模型定义
+# ==========================================
+class Config:
+    def __init__(self):
+        self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        self.lr = 1e-3
+        self.batch_size = 128
+        self.eva_epoch = 20        # 评估训练轮数
+        
+        self.lstm_hidden = 64
+        self.fc_hidden = 64
+        self.num_layers = 2
+        self.dropout = 0.2
+        
+        # FD001/FD002/FD004 敏感传感器索引 (14个)
+        self.feature_indices = [1, 2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 16, 19, 20]
+
+# 通用 LSTM 模型
+class LSTMModel(nn.Module):
+    def __init__(self, input_size, hidden_size, output_size, num_layers, dropout):
+        super(LSTMModel, self).__init__()
+        self.lstm = nn.LSTM(input_size, hidden_size, num_layers, 
+                            batch_first=True, dropout=dropout if num_layers > 1 else 0)
+        self.gap = nn.AdaptiveAvgPool1d(1) # Global Average Pooling
+        
+        self.regressor = nn.Sequential(
+            nn.Linear(hidden_size, hidden_size),
+            nn.ReLU(),
+            nn.Linear(hidden_size, output_size)
+        )
+
+    def forward(self, x):
+        # x: [Batch, Seq, Feat]
+        out, _ = self.lstm(x) 
+        out = out.permute(0, 2, 1) # -> [Batch, Hidden, Seq]
+        out = self.gap(out).squeeze(2) # -> [Batch, Hidden]
+        return self.regressor(out)
+
+# ==========================================
+# 1. 判别性评价 (Discriminative Score)
+# ==========================================
+def evaluate_discriminative_score(config, real_data, fake_data):
+    """训练二分类器区分 Real(0) vs Fake(1)"""
+    print("\n[Metric 1] Calculating Discriminative Score...")
+    
+    real_label = torch.zeros(len(real_data), 1)
+    fake_label = torch.ones(len(fake_data), 1)
+    
+    data = torch.cat([real_data, fake_data], dim=0)
+    labels = torch.cat([real_label, fake_label], dim=0)
+    
+    dataset = TensorDataset(data, labels)
+    train_size = int(0.8 * len(dataset))
+    train_ds, test_ds = random_split(dataset, [train_size, len(dataset) - train_size])
+    
+    train_loader = DataLoader(train_ds, batch_size=config.batch_size, shuffle=True)
+    test_loader = DataLoader(test_ds, batch_size=config.batch_size, shuffle=False)
+    
+    model = LSTMModel(input_size=real_data.shape[2], hidden_size=config.lstm_hidden, 
+                      output_size=1, num_layers=config.num_layers, dropout=config.dropout).to(config.device)
+    
+    optimizer = torch.optim.Adam(model.parameters(), lr=config.lr)
+    criterion = nn.BCEWithLogitsLoss()
+    
+    for epoch in range(config.eva_epoch):
+        model.train()
+        for x, y in train_loader:
+            x, y = x.to(config.device), y.to(config.device)
+            optimizer.zero_grad()
+            loss = criterion(model(x), y)
+            loss.backward()
+            optimizer.step()
+            
+    model.eval()
+    all_preds, all_labels = [], []
+    with torch.no_grad():
+        for x, y in test_loader:
+            x, y = x.to(config.device), y.to(config.device)
+            logits = model(x)
+            preds = (torch.sigmoid(logits) > 0.5).float()
+            all_preds.extend(preds.cpu().numpy())
+            all_labels.extend(y.cpu().numpy())
+            
+    acc = accuracy_score(all_labels, all_preds)
+    score = abs(0.5 - acc) # 越接近0越好
+    print(f"-> Discriminator Acc: {acc:.4f} (Ideal: 0.5)")
+    print(f"-> Discriminative Score: {score:.4f} (Lower is better)")
+    return score
+
+# ==========================================
+# 2. 预测性评价 (Predictive Score - 自回归 TSTR)
+# ==========================================
+def evaluate_predictive_score(config, real_test_data, fake_train_data):
+    """
+    TSTR: 在 Fake 数据上训练，在 Real 数据上测试。
+    任务：自回归预测，使用前 Seq-1 步的特征预测最后 1 步的特征。
+    """
+    print("\n[Metric 2] Calculating Predictive Score (Next-step TSTR)...")
+    
+    # 构建序列预测任务 X: [:-1], Y: [-1]
+    X_train = fake_train_data[:, :-1, :]
+    Y_train = fake_train_data[:, -1, :]
+    
+    X_test = real_test_data[:, :-1, :]
+    Y_test = real_test_data[:, -1, :]
+    
+    train_loader = DataLoader(TensorDataset(X_train, Y_train), batch_size=config.batch_size, shuffle=True)
+    test_loader = DataLoader(TensorDataset(X_test, Y_test), batch_size=config.batch_size, shuffle=False)
+    
+    num_features = fake_train_data.shape[2]
+    model = LSTMModel(input_size=num_features, hidden_size=config.lstm_hidden, 
+                      output_size=num_features, num_layers=config.num_layers, 
+                      dropout=config.dropout).to(config.device)
+    
+    optimizer = torch.optim.Adam(model.parameters(), lr=config.lr)
+    criterion = nn.MSELoss()
+    
+    for epoch in range(config.eva_epoch):
+        model.train()
+        for x, y in train_loader:
+            x, y = x.to(config.device), y.to(config.device)
+            optimizer.zero_grad()
+            loss = criterion(model(x), y)
+            loss.backward()
+            optimizer.step()
+            
+    model.eval()
+    preds_list, targets_list = [], []
+    with torch.no_grad():
+        for x, y in test_loader:
+            x, y = x.to(config.device), y.to(config.device)
+            pred = model(x)
+            preds_list.append(pred.cpu().numpy())
+            targets_list.append(y.cpu().numpy())
+            
+    preds_np = np.concatenate(preds_list, axis=0)
+    targets_np = np.concatenate(targets_list, axis=0)
+    rmse = np.sqrt(mean_squared_error(targets_np, preds_np))
+    
+    print(f"-> Predictive RMSE (Next-step): {rmse:.4f} (Lower is better)")
+    return rmse
+
+# ==========================================
+# 3. 统计与几何距离评价
+# ==========================================
+def evaluate_statistical_geometric(real_data, fake_data, n_samples=100):
+    """计算统计距离 (Wasserstein, FID-like) 和 几何距离 (DTW)"""
+    print(f"\n[Metric 3 & 4] Calculating Statistical & Geometric Metrics...")
+    
+    r_np = real_data.cpu().numpy()
+    f_np = fake_data.cpu().numpy()
+    
+    # 展平数据用于计算分布距离
+    r_flat = r_np.reshape(-1, r_np.shape[-1])
+    f_flat = f_np.reshape(-1, f_np.shape[-1])
+    
+    # 1. Wasserstein Distance
+    wd_list = [wasserstein_distance(r_flat[:, i], f_flat[:, i]) for i in range(r_flat.shape[1])]
+    avg_wd = np.mean(wd_list)
+    
+    # 2. Frechet Distance
+    mu1, sigma1 = np.mean(r_flat, axis=0), np.cov(r_flat, rowvar=False)
+    mu2, sigma2 = np.mean(f_flat, axis=0), np.cov(f_flat, rowvar=False)
+    diff = mu1 - mu2
+    covmean, _ = sqrtm(sigma1.dot(sigma2), disp=False)
+    if np.iscomplexobj(covmean): 
+        covmean = covmean.real
+    fid_score = np.sqrt(diff.dot(diff) + np.trace(sigma1) + np.trace(sigma2) - 2 * np.trace(covmean))
+    
+    # 3. DTW Distance (防崩溃采样)
+    actual_samples = min(len(r_np), len(f_np), n_samples)
+    print(f"   (Sampling {actual_samples} sequences for DTW to save time)")
+    idx = np.random.choice(min(len(r_np), len(f_np)), actual_samples, replace=False)
+    r_sample, f_sample = r_np[idx], f_np[idx]
+    
+    dtw_list = [dtw_ndim.distance(r_sample[i], f_sample[i]) for i in range(actual_samples)]
+    avg_dtw = np.mean(dtw_list)
+
+    print(f"-> Average Wasserstein Dist: {avg_wd:.4f}")
+    print(f"-> Frechet Distance (FID):   {fid_score:.4f}")
+    print(f"-> Average DTW Distance:     {avg_dtw:.4f}")
+    
+    return avg_wd, fid_score, avg_dtw
+
+# ==========================================
+# 4. 数据加载与智能归一化处理
+# ==========================================
+def load_and_preprocess_data(real_path, syn_path, config):
+    # --- A. 加载 Synthetic ---
+    syn_pack = np.load(syn_path, allow_pickle=True)
+    if isinstance(syn_pack, np.ndarray):
+        syn_data = syn_pack
+    else:
+        syn_key = 'data' if 'data' in syn_pack else list(syn_pack.keys())[0]
+        syn_data = syn_pack[syn_key]
+    
+    if syn_data.ndim == 3 and syn_data.shape[1] in [14, 21] and syn_data.shape[2] > 21:
+        syn_data = syn_data.transpose(0, 2, 1)
+
+    # --- B. 加载 Real ---
+    df = pd.read_csv(real_path, sep=r'\s+', header=None)
+    real_raw = df.iloc[:, 5:26].values if df.shape[1] >= 26 else df.values
+    
+    seq_len = syn_data.shape[1]
+    real_seqs = [real_raw[i : i + seq_len] for i in range(0, len(real_raw) - seq_len + 1, seq_len)]
+    real_data = np.array(real_seqs)
+
+    # --- C. 特征对齐 ---
+    if syn_data.shape[2] == 21:
+        syn_data = syn_data[:, :, config.feature_indices]
+        real_data = real_data[:, :, config.feature_indices]
+    elif syn_data.shape[2] == 14:
+        real_data = real_data[:, :, config.feature_indices]
+        
+    print(f"-> Raw Data Loaded. Real: {real_data.shape}, Syn: {syn_data.shape}")
+
+    # --- D. 内部归一化 (为深度学习模型准备) ---
+    # 利用真实数据 Fit 归一化器，然后 Transform 真实和合成数据
+    scaler = StandardScaler()
+    
+    # 转换形状用于拟合: (N, Seq, Feat) -> (N*Seq, Feat)
+    N_r, S_r, F = real_data.shape
+    N_s, S_s, _ = syn_data.shape
+    
+    real_flat = real_data.reshape(-1, F)
+    syn_flat = syn_data.reshape(-1, F)
+    
+    real_scaled_flat = scaler.fit_transform(real_flat)
+    syn_scaled_flat = scaler.transform(syn_flat)
+    
+    # 还原形状
+    real_scaled = real_scaled_flat.reshape(N_r, S_r, F)
+    syn_scaled = syn_scaled_flat.reshape(N_s, S_s, F)
+    
+    print("-> Data Standardized (Z-score) internally for stable training.")
+    
+    return torch.from_numpy(real_scaled).float(), torch.from_numpy(syn_scaled).float()
+
+
 import matplotlib.pyplot as plt
 import seaborn as sns
 from sklearn.manifold import TSNE
-from scipy.stats import wasserstein_distance
-from scipy.linalg import sqrtm
-
 import os
-from datetime import datetime
-import re
 
 # 设置绘图风格
 plt.rcParams['font.sans-serif'] = ['Arial']
 plt.rcParams['axes.unicode_minus'] = False
 sns.set_style("whitegrid")
 
-now = datetime.now().strftime("%Y-%m-%d-%H")
-
-# ==========================================
-# 1. MLP 判别器 (针对 2D 表格数据)
-# ==========================================
-class MLPDiscriminator(nn.Module):
-    def __init__(self, input_dim, hidden_dim=64):
-        super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(input_dim, hidden_dim),
-            nn.ReLU(),
-            nn.Linear(hidden_dim, hidden_dim // 2),
-            nn.ReLU(),
-            nn.Linear(hidden_dim // 2, 1),
-            nn.Sigmoid()
-        )
-
-    def forward(self, x):
-        return self.net(x)
-
-def evaluate_discriminative_score(real_data, fake_data, epochs=20, device='cpu'):
+def evaluate_multivariate_timeseries_visual(real_data, syn_data, feature_names=None, save_prefix='FD001'):
     """
-    计算判别分数
-    real_data: (N, Dim) 2D Array
-    fake_data: (M, Dim) 2D Array
+    专门针对 3D 时序数据 (Batch, Seq, Feature) 的可视化诊断
+    real_data: Tensor or Numpy array (N, Seq, Feat)
+    syn_data: Tensor or Numpy array (M, Seq, Feat)
     """
-    # 转换为 Tensor
-    real_tensor = torch.from_numpy(real_data).float().to(device)
-    fake_tensor = torch.from_numpy(fake_data).float().to(device)
+    print("\n[Visual Debugging] Generating diagnostic plots...")
     
-    # 构造标签: Real=1, Fake=0
-    labels_real = torch.ones(len(real_tensor), 1).to(device)
-    labels_fake = torch.zeros(len(fake_tensor), 1).to(device)
-    
-    # 合并数据
-    data = torch.cat([real_tensor, fake_tensor], dim=0)
-    labels = torch.cat([labels_real, labels_fake], dim=0)
-    
-    # 初始化 MLP 判别器
-    disc = MLPDiscriminator(input_dim=real_tensor.shape[1]).to(device)
-    optimizer = torch.optim.Adam(disc.parameters(), lr=0.001)
-    criterion = nn.BCELoss()
-    
-    dataset = TensorDataset(data, labels)
-    loader = DataLoader(dataset, batch_size=64, shuffle=True)
-    
-    print(f"Training MLP Discriminator for {epochs} epochs...")
-    for _ in range(epochs):
-        for x, y in loader:
-            optimizer.zero_grad()
-            pred = disc(x)
-            loss = criterion(pred, y)
-            loss.backward()
-            optimizer.step()
-    
-    # 计算准确率 (越接近 0.5 越好)
-    with torch.no_grad():
-        preds = disc(data).cpu().numpy() > 0.5
-        y_true = labels.cpu().numpy()
-        acc = accuracy_score(y_true, preds)
-        
-    print(f"Discriminator Accuracy: {acc:.4f}")
-    return abs(0.5 - acc) # Discriminative Score
-
-# ==========================================
-# 【新增】 2. 统计距离评估 (FID & Wasserstein)
-# ==========================================
-def calculate_frechet_distance(mu1, sigma1, mu2, sigma2, eps=1e-6):
-    """Numpy implementation of the Frechet Distance."""
-    mu1 = np.atleast_1d(mu1)
-    mu2 = np.atleast_1d(mu2)
-
-    sigma1 = np.atleast_2d(sigma1)
-    sigma2 = np.atleast_2d(sigma2)
-
-    assert mu1.shape == mu2.shape, "Training and test mean vectors have different lengths"
-    assert sigma1.shape == sigma2.shape, "Training and test covariances have different dimensions"
-
-    diff = mu1 - mu2
-
-    # Product might be almost singular
-    covmean, _ = sqrtm(sigma1.dot(sigma2), disp=False)
-    
-    # Numerical instability might lead to small complex numbers
-    if not np.isfinite(covmean).all():
-        msg = "fid calculation produces singular product; adding %s to diagonal of cov estimates" % eps
-        print(msg)
-        offset = np.eye(sigma1.shape[0]) * eps
-        covmean = sqrtm((sigma1 + offset).dot(sigma2 + offset))
-
-    # Only take real component
-    if np.iscomplexobj(covmean):
-        if not np.allclose(np.diagonal(covmean).imag, 0, atol=1e-3):
-            m = np.max(np.abs(covmean.imag))
-            raise ValueError("Imaginary component {}".format(m))
-        covmean = covmean.real
-
-    tr_covmean = np.trace(covmean)
-
-    return (diff.dot(diff) + np.trace(sigma1) + np.trace(sigma2) - 2 * tr_covmean)
-
-def get_statistics(data, scaler=None):
-    """
-    计算均值和协方差，并支持标准化
-    :param data: (N, D) 形状的数据
-    :param scaler: 用于标准化的 scaler (mean, std)
-    """
-    # 1. 维度检查与展平：如果是 (N, Seq, Feat)，展平为 (N, Seq*Feat)
-    if data.ndim > 2:
-        data = data.reshape(data.shape[0], -1)
-    
-    # 2. 【核心优化】标准化 (Z-Score Normalization)
-    # 必须使用真实数据的统计量来标准化生成数据，保证相对距离的意义
-    if scaler is None:
-        mean_val = np.mean(data, axis=0)
-        std_val = np.std(data, axis=0) + 1e-6 # 防止除零
-        scaler = (mean_val, std_val)
-    
-    mean_ref, std_ref = scaler
-    # 执行标准化：将数据映射到 N(0, 1) 附近，大幅降低数值量级
-    data_norm = (data - mean_ref) / std_ref
-    
-    mu = np.mean(data_norm, axis=0)
-    sigma = np.cov(data_norm, rowvar=False)
-    
-    return mu, sigma, scaler
-
-def calculate_frechet_distance(mu1, sigma1, mu2, sigma2, eps=1e-6, normalize_by_dim=False):
-    """
-    Numpy implementation of the Frechet Distance with Optimization.
-    优化点：增加了数值稳定性和可选的维度归一化
-    """
-    mu1 = np.atleast_1d(mu1)
-    mu2 = np.atleast_1d(mu2)
-
-    sigma1 = np.atleast_2d(sigma1)
-    sigma2 = np.atleast_2d(sigma2)
-
-    assert mu1.shape == mu2.shape, "Training and test mean vectors have different lengths"
-    assert sigma1.shape == sigma2.shape, "Training and test covariances have different dimensions"
-
-    diff = mu1 - mu2
-
-    # Product might be almost singular
-    covmean, _ = sqrtm(sigma1.dot(sigma2), disp=False)
-    
-    # Numerical instability might lead to small complex numbers
-    if not np.isfinite(covmean).all():
-        msg = "fid calculation produces singular product; adding %s to diagonal of cov estimates" % eps
-        # print(msg) # 可以注释掉减少日志
-        offset = np.eye(sigma1.shape[0]) * eps
-        covmean = sqrtm((sigma1 + offset).dot(sigma2 + offset))
-
-    # Only take real component
-    if np.iscomplexobj(covmean):
-        if not np.allclose(np.diagonal(covmean).imag, 0, atol=1e-3):
-            m = np.max(np.abs(covmean.imag))
-            raise ValueError("Imaginary component {}".format(m))
-        covmean = covmean.real
-
-    tr_covmean = np.trace(covmean)
-
-    # 原始 Squared Frechet Distance
-    fid_squared = diff.dot(diff) + np.trace(sigma1) + np.trace(sigma2) - 2 * tr_covmean
-    
-    # 【优化点】防止计算误差导致的微小负数
-    if fid_squared < 0:
-        fid_squared = 0
-        
-    # 【优化点】返回开方后的值 (Distance 而不是 Squared Distance)
-    # 这样量级会从 18000 -> sqrt(18000) ≈ 134
-    fid = np.sqrt(fid_squared)
-    
-    # 【可选优化】如果维度特别高，除以维度数进行平均
-    if normalize_by_dim:
-        fid = fid / mu1.shape[0]
-
-    return fid
-
-# ==========================================
-# 调用示例 (封装流程)
-# ==========================================
-def evaluate_fid_score(real_data, pred_data):
-    """
-    封装后的评估函数
-    real_data: (Batch, Seq_Len, Dim)
-    pred_data: (Batch, Seq_Len, Dim)
-    """
-    # 1. 转为 Numpy
+    # 转为 numpy
     if hasattr(real_data, 'cpu'): real_data = real_data.cpu().numpy()
-    if hasattr(pred_data, 'cpu'): pred_data = pred_data.cpu().numpy()
-    
-    # 2. 计算真实数据的统计量，并获取标准化参数
-    mu1, sigma1, scaler = get_statistics(real_data, scaler=None)
-    
-    # 3. 使用真实数据的参数 标准化 预测数据 (关键步骤)
-    mu2, sigma2, _ = get_statistics(pred_data, scaler=scaler)
-    
-    # 4. 计算距离
-    fid_score = calculate_frechet_distance(mu1, sigma1, mu2, sigma2)
-    
-    return fid_score
-
-def evaluate_statistical_metrics(real_data, syn_data, feature_names=None):
-    """
-    计算 Wasserstein 距离 和 Fréchet Distance
-    优化：对 WD 也进行标准化，消除物理量级的影响
-    """
-    print("-" * 30)
-    print("Evaluating Statistical Metrics...")
-    
-    # 维度检查与展平
-    if real_data.ndim > 2:
-        real_data = real_data.reshape(real_data.shape[0], -1)
-    if syn_data.ndim > 2:
-        syn_data = syn_data.reshape(syn_data.shape[0], -1)
-
-    # 1. Wasserstein Distance (Normalized)
-    wd_list = []
-    N, D = real_data.shape
-    
-    # 【关键修改】预计算真实数据的统计量，用于标准化
-    # 这样比较的是相对分布形态，而不是绝对数值差异
-    real_mean = np.mean(real_data, axis=0)
-    real_std = np.std(real_data, axis=0) + 1e-6  # 防止除以0
-    
-    for i in range(D):
-        # 使用真实数据的均值和方差对 两者 都进行标准化
-        # 这样可以看出生成分布相对于真实分布的偏差（以标准差为单位）
-        r_norm = (real_data[:, i] - real_mean[i]) / real_std[i]
-        s_norm = (syn_data[:, i] - real_mean[i]) / real_std[i]
+    if hasattr(syn_data, 'cpu'): syn_data = syn_data.cpu().numpy()
         
-        wd = wasserstein_distance(r_norm, s_norm)
-        wd_list.append(wd)
-    
-    avg_wd = np.mean(wd_list)
-    
-    # 2. Fréchet Distance (FD) - (假设该函数内部已包含标准化)
-    fd_score = evaluate_fid_score(real_data, syn_data)
-    
-    # --- 打印结果 ---
-    print(f"1. Avg Wasserstein Dist (Normalized): {avg_wd:.4f} (Lower is better)")
-    # 现在的 WD 通常应该在 0.0x 到 1.0 之间。如果 > 1.0 说明分布差异非常大。
-    
-    print(f"2. Fréchet Distance (FD):             {fd_score:.4f} (Lower is better)")
-    
-    # 打印差异最大的特征（基于标准化后的 WD，更能反映真实的分布偏离）
-    if feature_names:
-        # 确保 feature_names 长度匹配
-        if len(feature_names) != D:
-             # 如果数据被展平了（Sequence * Features），这里可能需要调整名字
-             print("   (Feature names alignment skipped due to flattening)")
-        else:
-            sorted_indices = np.argsort(wd_list)[::-1]
-            print("   Top 3 features with largest Distribution Shift (Normalized WD):")
-            for idx in sorted_indices[:3]:
-                fname = feature_names[idx]
-                print(f"   - {fname}: {wd_list[idx]:.4f}")
-
-    print("-" * 30)
-    
-    return avg_wd, fd_score
-
-# ==========================================
-# 2. 可视化分析 (适配 2D 数据)
-# ==========================================
-def evaluate_multivariate_data(real_data, syn_data, feature_names=None, string_date=None):
-    """
-    real_data: (N, D)
-    syn_data: (M, D)
-    """
-    N, D = real_data.shape
+    N_r, Seq, D = real_data.shape
+    N_s, _, _ = syn_data.shape
     
     if feature_names is None:
-        feature_names = [f'Feat_{i}' for i in range(D)]
+        feature_names = [f'S_{i+1}' for i in range(D)] # 传感器名称
 
-    # --- 1. 相关性矩阵对比 ---
-    # 直接计算 (Feature, Feature) 相关性
-    corr_real = np.corrcoef(real_data.T)
-    corr_syn = np.corrcoef(syn_data.T)
+    # ---------------------------------------------------------
+    # 0. 【新增】时序轨迹走势对比 (排查 DTW 巨大的原因)
+    # ---------------------------------------------------------
+    fig, axes = plt.subplots(2, 3, figsize=(18, 8))
+    fig.suptitle("Time-Series Trajectory Comparison (Random Samples)", fontsize=16)
     
-    # 处理可能的无效值
-    corr_real = np.nan_to_num(corr_real)
-    corr_syn = np.nan_to_num(corr_syn)
+    # 随机抽样 5 条真实曲线和 5 条生成曲线
+    sample_r = np.random.choice(N_r, 5, replace=False)
+    sample_s = np.random.choice(N_s, 5, replace=False)
     
-    fig, ax = plt.subplots(1, 3, figsize=(24, 6))
+    # 画前 6 个传感器的轨迹
+    for i, ax in enumerate(axes.flatten()):
+        if i >= D: break
+        # 画真实序列 (蓝色实线)
+        for idx in sample_r:
+            ax.plot(real_data[idx, :, i], color='blue', alpha=0.5, linewidth=1.5, 
+                    label='Real' if idx == sample_r[0] else "")
+        # 画生成序列 (红色虚线)
+        for idx in sample_s:
+            ax.plot(syn_data[idx, :, i], color='red', alpha=0.5, linewidth=1.5, linestyle='--', 
+                    label='Syn' if idx == sample_s[0] else "")
+        ax.set_title(f"Feature: {feature_names[i]}")
+        if i == 0: ax.legend()
+        
+    plt.tight_layout()
+    plt.savefig(f'{save_prefix}_Trajectory_Comparison.png', dpi=300)
+    plt.close()
+
+    # ---------------------------------------------------------
+    # 以下为适配 3D 数据的“三板斧”：需要先将数据展平为 (N*Seq, Feat)
+    # ---------------------------------------------------------
+    real_flat = real_data.reshape(-1, D)
+    syn_flat = syn_data.reshape(-1, D)
+
+    # 1. 相关性矩阵对比
+    corr_real = np.nan_to_num(np.corrcoef(real_flat.T))
+    corr_syn = np.nan_to_num(np.corrcoef(syn_flat.T))
     
+    fig, ax = plt.subplots(1, 3, figsize=(20, 6))
     sns.heatmap(corr_real, ax=ax[0], cmap='coolwarm', vmin=-1, vmax=1)
     ax[0].set_title("Real Data Correlation")
     
@@ -318,196 +331,96 @@ def evaluate_multivariate_data(real_data, syn_data, feature_names=None, string_d
     ax[2].set_title(f"Difference (Frobenius: {np.linalg.norm(diff):.4f})")
     
     plt.tight_layout()
-    plt.savefig(os.path.join(os.path.dirname(__file__), f'{string_date}_Correlation_Comparison.tif'), dpi=300)
-    # plt.show()
+    plt.savefig(f'{save_prefix}_Correlation_Comparison.png', dpi=300)
+    plt.close()
     
-    # --- 2. 逐特征分布对比 (KDE) ---
-    # 随机选 4 个特征展示
+    # 2. 逐特征分布对比 (KDE) - 排查 Wasserstein 距离高的原因
     selected_feats = np.random.choice(range(D), min(D, 4), replace=False)
     fig, axes = plt.subplots(1, 4, figsize=(20, 4))
     
-    # 为了绘图速度，采样最多 5000 个点
-    idx_r = np.random.choice(len(real_data), min(len(real_data), 5000), replace=False)
-    idx_s = np.random.choice(len(syn_data), min(len(syn_data), 5000), replace=False)
+    # 采样 5000 个点画分布
+    idx_r = np.random.choice(len(real_flat), min(len(real_flat), 5000), replace=False)
+    idx_s = np.random.choice(len(syn_flat), min(len(syn_flat), 5000), replace=False)
     
     for i, feat_idx in enumerate(selected_feats):
-        sns.kdeplot(real_data[idx_r, feat_idx], ax=axes[i], color='blue', label='Real', fill=True, alpha=0.1)
-        sns.kdeplot(syn_data[idx_s, feat_idx], ax=axes[i], color='red', label='Syn', linestyle='--')
-        
-        fname = feature_names[feat_idx] if feat_idx < len(feature_names) else str(feat_idx)
-        axes[i].set_title(f"{fname}")
+        sns.kdeplot(real_flat[idx_r, feat_idx], ax=axes[i], color='blue', label='Real', fill=True, alpha=0.1)
+        sns.kdeplot(syn_flat[idx_s, feat_idx], ax=axes[i], color='red', label='Syn', linestyle='--')
+        axes[i].set_title(f"Dist of {feature_names[feat_idx]}")
         if i == 0: axes[i].legend()
         
     plt.tight_layout()
-    plt.savefig(os.path.join(os.path.dirname(__file__), f'{string_date}_KDE_Comparison.tif'), dpi=300)
-    # plt.show()
+    plt.savefig(f'{save_prefix}_KDE_Comparison.png', dpi=300)
+    plt.close()
 
-    # --- 3. t-SNE 可视化 ---
-    print("Calculating t-SNE...")
-    # 采样 1000 个点进行 t-SNE (点太多会很慢且看不清)
-    num_samples = min(len(real_data), len(syn_data), 1000)
+    # 3. t-SNE 可视化 (降维分布对比)
+    print("   -> Calculating t-SNE (Sampled points)...")
+    num_samples = min(len(real_flat), len(syn_flat), 1500) # 3D 数据点多，适当增加采样
+    idx_real = np.random.choice(len(real_flat), num_samples, replace=False)
+    idx_syn = np.random.choice(len(syn_flat), num_samples, replace=False)
     
-    idx_real = np.random.choice(len(real_data), num_samples, replace=False)
-    idx_syn = np.random.choice(len(syn_data), num_samples, replace=False)
-    
-    X_combined = np.concatenate([real_data[idx_real], syn_data[idx_syn]], axis=0)
-    
-    # 【修改点1】：直接生成字符串标签，而不是 0 和 1
-    # 这样 Seaborn 就能直接识别并显示正确的图例文本
+    X_combined = np.concatenate([real_flat[idx_real], syn_flat[idx_syn]], axis=0)
     labels = np.concatenate([['Real'] * num_samples, ['Synthetic'] * num_samples])
     
     tsne = TSNE(n_components=2, perplexity=30, random_state=42, init='pca', learning_rate='auto')
     X_emb = tsne.fit_transform(X_combined)
     
     plt.figure(figsize=(8, 6))
-    
-    # 【修改点2】：palette 的键改为对应的字符串，hue 传入字符串标签
     sns.scatterplot(x=X_emb[:,0], y=X_emb[:,1], hue=labels, 
                     palette={'Real':'blue', 'Synthetic':'red'}, 
-                    alpha=0.6, s=20)
+                    alpha=0.5, s=15, edgecolor=None)
+    plt.legend(title='Data Source')
+    plt.title(f"t-SNE Comparison (Flattened 3D Data)")
+    plt.savefig(f'{save_prefix}_TSNE.png', dpi=300)
+    plt.close()
     
-    # 【修改点3】：移除 labels 参数，只设置标题
-    # Seaborn 已经根据 hue 自动生成了正确的颜色和标签，这里只需要设置图例标题
-    plt.legend(title='Data Type')
-    
-    plt.title("t-SNE Comparison (2D Data)")
-    plt.savefig(os.path.join(os.path.dirname(__file__), f'{string_date}_TSNE_2D.tif'), dpi=300)
-    # plt.show()
+    print(f"   -> Visualizations saved as {save_prefix}_*.png")
+
 
 # ==========================================
-# 3. 数据加载 (适配 2D 形状)
+# 主程序
 # ==========================================
-def load_2d_data(csv_path, npz_path, col_names=None):
-    """
-    加载并对齐数据形状为 (N, D)
-    """
-    # 1. 加载生成数据
-    if npz_path.endswith('.npz'):
-        syn_pack = np.load(npz_path)
-        # 假设 'data' 里的数据。注意：如果原来是 (N, C, 1) 或者 (N, 1, C)，需要压缩维度
-        if 'DM_MTS' in npz_path or npz_path.endswith('generate_dataset.npz'):
-            syn_data = syn_pack['data'][:, np.random.randint(0, syn_pack['data'].shape[1]), :]
-        elif npz_path.endswith('WT_feat21.npz') or npz_path.endswith('WT_feat19.npz') or npz_path.endswith('WT_feat19v2.npz') or npz_path.endswith('WT_feat16.npz'):
-            syn_data = syn_pack['data'][:, :, np.random.randint(0, syn_pack['data'].shape[2])]
-        elif npz_path.endswith('.npz') and not npz_path.endswith('generated_result.npz'):
-            syn_data = syn_pack['data'][:, 4:]
-            num_cols = syn_data.shape[1]
-            mask = np.ones(num_cols, dtype=bool)
-            mask[12:14] = False 
-            syn_data = syn_data[:, mask]
-        elif npz_path.endswith('generated_result.npz'):
-            syn_data = syn_pack['data'][:, 7:]
-        else:
-            syn_data = syn_pack[:, 4:]
-    elif npz_path.endswith('2025-05-22-20_N2_WindTurbine.csv'):
-        # 1. 读取 CSV 并直接转换为 Numpy 数组 (float32)
-        # 注意：这里先把 df 变成 numpy array，后续逻辑才通顺
-        raw_data = pd.read_csv(npz_path, header=0).values.astype(np.float32)
-        
-        # 2. 修改变量名：使用 raw_data 而不是 syn_pack
-        syn_data = raw_data[:, 8:]  # 去掉前4列
-        
-        # 3. 后续逻辑保持不变
-        num_cols = syn_data.shape[1]
-        mask = np.ones(num_cols, dtype=bool)
-        mask[13:18] = False  # 去掉切片后的第12、13列
-    
-        # 应用掩码
-        syn_data = syn_data[:, mask]
-    
-    # 挤压维度：(N, C, 1) -> (N, C)
-    if syn_data.ndim == 3:
-        # 如果是 (N, 21, 1)，去掉最后一维
-        if syn_data.shape[2] == 1:
-            syn_data = syn_data.squeeze(2)
-        # 如果是 (N, 1, 21)，去掉中间维
-        elif syn_data.shape[1] == 1:
-            syn_data = syn_data.squeeze(1)
-            
-    print(f"Synthetic Data Shape: {syn_data.shape}") # 期望是 (N, 21)
-    
-    # 2. 加载真实数据
-    if csv_path.endswith('.csv'):
-        df = pd.read_csv(csv_path, header=0)
-        if col_names:
-            # 确保列顺序一致，且只取特征列
-            # real_data = df[col_names].values.astype(np.float32)
-            real_data = df[col_names].sample(n=len(syn_data), replace=False, random_state=42).values.astype(np.float32)
-        else:
-            real_data = df.values.sample(n=len(syn_data), replace=False, random_state=42).astype(np.float32)
-    elif csv_path.endswith('.npz'):
-        real_npz = np.load(csv_path)
-        real_data = real_npz['data'][:, np.random.randint(0, real_npz['data'].shape[1]), :]
-
-    print(f"Real Data Shape: {real_data.shape}") # 期望是 (M, 16)
-    
-    # 维度一致性检查
-    if syn_data.shape[1] != real_data.shape[1]:
-        raise ValueError(f"Feature dimension mismatch! Real: {real_data.shape[1]}, Syn: {syn_data.shape[1]}")
-        
-    return real_data, syn_data
-
 if __name__ == '__main__':
-    # 替换为你的实际路径
-    real_path = r'E:\CMPASS\AMyProject\data\dap_tenmindata_7_202101_cleaned.csv'
-    syn_path = r'E:\CMPASS\RTX3080ti\weights\syn_data_test\syn_2025-12-17-09_WT_feat16.npz'
-    # 1. 获取基础文件名和保存目录
-    file_name = os.path.basename(syn_path)
-    save_dir = os.path.dirname(__file__)
-
-    # 2. 提取核心标识符 (增加异常处理防止正则匹配失败)
-    match = re.search(r'syn_(.*?)_WT_feat16', file_name)
-    if match:
-        base_string = match.group(1)
-    else:
-        # 如果正则没匹配到，兜底使用文件名去掉后缀
-        base_string = os.path.splitext(file_name)[0]
-
-    # 3. 自动递增标号逻辑
-    final_string = base_string
-    counter = 1
-
-    # 检查文件是否存在，如果存在则循环尝试 v1, v2, v3...
-    # 这里以 '_Correlation_Comparison.png' 为检测锚点
-    while os.path.exists(os.path.join(save_dir, f'{final_string}_Correlation_Comparison.tif')):
-        print(f"File with ID '{final_string}' exists. Incrementing version...")
-        final_string = f"{base_string}_v{counter}"
-        counter += 1
-
-    # 4. 最终结果
-    print(f"Final unique ID to use: {final_string}")
-
-    csv_columns = [
-        'MainBearingSpeedMean', 'GeneratorSpeedMean', 'MainBearingTempFrontMean', 'MainBearingTempBackMean', 
-        'GearboxDEBearingTempMean', 'GearboxNDEBearingTempMean', 'GearboxOilSumpTempMean', 'GeneratorDEBearingTempMean', 
-        'GeneratorNDEBearingTempMean', 'GeneratorWindingTempUMean', 'GeneratorWindingTempVMean', 'GeneratorWindingTempWMean', 
-        'YawErrorMean', 'GridPhaseCurrentABMean', 'GridPhaseCurrentBCMean', 'GridPhaseCurrentCAMean'
-    ]
+    cfg = Config()
+    
+    # 配置路径
+    name_cong_dataset = 'FD002'
+    REAL_PATH = rf'data/test_{name_cong_dataset}.txt'
+    FAKE_PATH = rf'E:\CMPASS\AGitHub\MC-CMSDM-Compared-CMAPSS\RTX3080Ti217\syn_fd002.npz'
+    
+    print("="*50)
+    print(f" STARTING EVALUATION: {name_cong_dataset} ".center(50, "="))
+    print(f" Device in use: {cfg.device}")
+    print("="*50)
     
     try:
-        # 1. 加载数据
-        real_data, syn_data = load_2d_data(real_path, syn_path, csv_columns)
+        if not os.path.exists(FAKE_PATH):
+            raise FileNotFoundError(f"Synthetic file not found: {FAKE_PATH}")
+            
+        # 1. 加载并标准化数据
+        real_data, fake_data = load_and_preprocess_data(REAL_PATH, FAKE_PATH, cfg)
         
-        # 2. 判别分数
-        device = 'cuda' if torch.cuda.is_available() else 'cpu'
-        score = evaluate_discriminative_score(real_data, syn_data, epochs=20, device=device)
-        print(f"Discriminative Score: {score:.4f} (Lower is better)")
-
-        # 3. 【新增】统计距离 (Wasserstein & Fréchet)
-        wd_score, fd_score = evaluate_statistical_metrics(real_data, syn_data, csv_columns)
-
-        print("="*40)
-        print("Summary of Evaluation Metrics:")
-        print(f"1. Discriminative Score: {score:.4f} (Ideal: 0.0)")
-        print(f"2. Avg Wasserstein Dist: {wd_score:.4f} (Ideal: 0.0)")
-        print(f"3. Fréchet Distance  : {fd_score:.4f} (Ideal: 0.0)")
-        print("="*40)
+        # 2. 判别性评价 (Discriminative)
+        disc_score = evaluate_discriminative_score(cfg, real_data, fake_data)
         
-        # 3. 可视化
-        evaluate_multivariate_data(real_data, syn_data, csv_columns, string_date=final_string)
+        # 3. 统计与几何评价 (Distances)
+        wd_val, fd_val, dtw_val = evaluate_statistical_geometric(real_data, fake_data, n_samples=100)
         
+        # 4. 预测性评价 (Predictive)
+        rmse_val = evaluate_predictive_score(cfg, real_data, fake_data)
+        
+        # 5. 打印最终报告
+        print("\n" + "="*50)
+        print(f" FINAL REPORT: {name_cong_dataset} ".center(50, "="))
+        print(f" 1. Discriminative Score: {disc_score:.4f} (Ideal: 0.0)")
+        print(f" 2. Predictive RMSE:      {rmse_val:.4f} (Lower is better)")
+        print(f" 3. Wasserstein Dist:     {wd_val:.4f}")
+        print(f" 4. Frechet Distance:     {fd_val:.4f}")
+        print(f" 5. Average DTW:          {dtw_val:.4f}")
+        print("="*50)
+        
+        evaluate_multivariate_timeseries_visual(real_data, fake_data, save_prefix=name_cong_dataset)
+    
     except Exception as e:
-        print(f"Error occurred: {e}")
+        print(f"\n[ERROR] Evaluation interrupted: {e}")
         import traceback
         traceback.print_exc()
-        

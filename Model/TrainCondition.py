@@ -2,227 +2,114 @@ import torch
 import torch.optim as optim
 from torch.utils.data import DataLoader, TensorDataset
 import numpy as np
-import matplotlib.pyplot as plt
 from tqdm import tqdm
 import wandb
 import os
 
-# 导入核心组件
 from Model.DiffusionCondition import RectifiedFlowTrainer, RectifiedFlowSampler
 from Model.UDiT import U_DiT
 from Scheduler import GradualWarmupScheduler
 
-from Parameters.Compare_parameters import count_parameters
-
 def train(args, train_data, train_label):
-    """
-    Rectified Flow 训练函数
-    Args:
-        args: 全局参数配置
-        train_data: 训练特征张量 (Batch, Channels, Length)
-        train_label: 训练标签张量 (Batch, Label_Dim)
-    """
     device = args.device
-
-    # 维度检查与修正 (确保是 Channel-First: Batch, 21, Seq_Len)
-    if train_data.ndim == 3 and train_data.shape[-1] == args.input_size:
-        print(f"Permuting train_data from {train_data.shape} to (Batch, Features, Seq_Len)")
-        train_data = train_data.permute(0, 2, 1)
     
-    # 1. 数据集构建
-    train_dataset = TensorDataset(train_data.to(device), train_label.to(device))
+    # [SHAPE MONITOR] 确保输入是 (Batch, Seq_Len, Features)
+    print(f"\n[SHAPE MONITOR] DataLoader Input: {train_data.shape}")
     
-    # 使用 args.batch_size
-    batch_size = getattr(args, 'batch_size', 512)
-    dataloader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
+    # 数据集准备: Rectified Flow 通常在 Model 内部处理 (B, C, L)
+    # 我们先保持 (B, L, C) 放入 DataLoader，取出来后再 permute
+    train_dataset = TensorDataset(train_data, train_label)
+    dataloader = DataLoader(train_dataset, batch_size=args.batch_size, shuffle=True)
 
-    # 2. 模型初始化
+    # 初始化模型
     net_model = U_DiT(
-        dim=32, 
-        dim_mults=(1, 2, 2), 
-        cond_drop_prob=args.dropout, # 这是模型内部特征层的 dropout，与 CFG 的 label dropout 不同
-        channels=args.input_size, 
-        feature_dim=args.feature_columns_length,
-        num_classes=args.output_size,
+        dim=args.hidden,
+        dim_mults=args.dim_mults,
+        channels=args.input_size,    # 21
+        num_classes=args.output_size # 4
     ).to(device)
 
-    count_parameters(net_model)
-
-    # 3. 优化器与调度器
     optimizer = optim.AdamW(net_model.parameters(), lr=args.lr, weight_decay=1e-4)
+    cosine_scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epoch)
+    warmup_scheduler = GradualWarmupScheduler(optimizer, multiplier=args.multiplier, warm_epoch=5, after_scheduler=cosine_scheduler)
     
-    cosine_scheduler = optim.lr_scheduler.CosineAnnealingLR(
-        optimizer=optimizer, T_max=args.epoch, eta_min=0, last_epoch=-1
-    )
+    # 训练器
+    trainer = RectifiedFlowTrainer(net_model, label_drop_prob=args.dropout).to(device)
+
+    print(f"Start Training on {device}...")
     
-    warmup_scheduler = GradualWarmupScheduler(
-        optimizer=optimizer, 
-        multiplier=args.multiplier,
-        warm_epoch=args.epoch // 10 + 1,
-        after_scheduler=cosine_scheduler
-    )
-
-    # 4. Rectified Flow 训练器初始化
-    # label_drop_prob=0.1 用于实现 Classifier-Free Guidance (CFG) 的训练
-    trainer = RectifiedFlowTrainer(net_model, label_drop_prob=0.1).to(device)
-
-    # 5. 训练循环
-    best_loss = float('inf')
-    loss_history = []
-    
-    print(f"Start Training on {device} | Batch Size: {batch_size}")
-
     for e in range(args.epoch):
         net_model.train()
-        epoch_losses = []
+        epoch_loss = []
         
-        with tqdm(dataloader, desc=f"Epoch {e+1}/{args.epoch}", dynamic_ncols=True) as pbar:
-            for x_batch, y_batch in pbar:
-                # x_batch: (B, C, L), y_batch: (B, Label_Dim)
+        with tqdm(dataloader, dynamic_ncols=True, desc=f"Epoch {e+1}") as pbar:
+            for x, y in pbar:
+                x, y = x.to(device), y.to(device)
+                
+                # [SHAPE MONITOR] 仅在第一轮打印
+                if e == 0 and len(epoch_loss) == 0:
+                     print(f"[SHAPE MONITOR] Before Permute: {x.shape}")
+                
+                # 关键：转置为 (Batch, Channels, Length)
+                if x.ndim == 3 and x.shape[-1] == args.input_size:
+                    x = x.permute(0, 2, 1)
+                
                 optimizer.zero_grad()
-                
-                # [修改点 1] 移除手动 Dropout
-                # RectifiedFlowTrainer 内部已经实现了 label_drop_prob 逻辑
-                # 直接传入原始标签即可
-                loss = trainer(x_batch, y_batch)
-                
+                loss = trainer(x, y) # y 是 condition
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(net_model.parameters(), args.grad_clip)
                 optimizer.step()
                 
-                epoch_losses.append(loss.item())
-                
-                # 更新进度条
-                pbar.set_postfix({
-                    "Loss": f"{loss.item():.4f}", 
-                    "LR": f"{optimizer.param_groups[0]['lr']:.6f}"
-                })
-
+                epoch_loss.append(loss.item())
+                pbar.set_postfix({'loss': f"{loss.item():.4f}"})
+        
         warmup_scheduler.step()
-        avg_epoch_loss = np.mean(epoch_losses)
-        loss_history.append(avg_epoch_loss)
-        
-        # 记录日志
-        wandb.log({"Diffusion_Loss": avg_epoch_loss, "Epoch": e})
-        
-        # 保存最佳模型 (Epoch > 5 后)
-        if e > 5 and avg_epoch_loss < best_loss:
-            best_loss = avg_epoch_loss
+        avg_loss = np.mean(epoch_loss)
+        if e % 10 == 0:
+            print(f"Epoch {e}: Loss {avg_loss:.5f}")
             torch.save(net_model.state_dict(), args.model_path)
-            print(f'--> Model Improved! Loss: {best_loss:.4f} saved to {args.model_path}')
 
-    # 6. 训练结束后的可视化
-    plot_loss_curve(loss_history, args.model_path)
-    print('Training complete!')
-
-
-def sample(args, train_label=None):
-    """
-    Rectified Flow 采样函数
-    """
-    if train_label is None:
-        raise ValueError("Error: train_label must be provided for conditional sampling.")
-
-    # 维度检查 (确保是 Batch 模式)
-    if train_label.dim() == 1:
-        if train_label.shape[0] == args.output_size:
-            train_label = train_label.unsqueeze(0) 
+    torch.save(net_model.state_dict(), args.model_path)
+    print("Training Finished.")
     
+    # 自动开始采样
+    sample(args, train_label[:100]) # 采样前100个作为示例
+
+def sample(args, cond_labels):
+    print("\n[Sampling] Starting...")
     device = args.device
     
-    # 1. 加载模型
-    net_model = U_DiT(
-        dim=32, 
-        dim_mults=(1, 2, 2), 
-        cond_drop_prob=args.dropout, 
-        channels=args.input_size,
-        feature_dim=args.feature_columns_length,
-        num_classes=args.output_size,
-    ).to(device)
-
-    # 加载权重
-    if not os.path.exists(args.model_path):
-        raise FileNotFoundError(f"Model weights not found at {args.model_path}")
-        
-    ckpt = torch.load(args.model_path, map_location=device)
-    net_model.load_state_dict(ckpt)
-    print(f"Model weights loaded from {args.model_path}")
+    # 加载模型
+    net_model = U_DiT(dim=args.hidden, channels=args.input_size, num_classes=args.output_size).to(device)
+    net_model.load_state_dict(torch.load(args.model_path, map_location=device))
     net_model.eval()
-
-    # 2. 初始化采样器
+    
     sampler = RectifiedFlowSampler(net_model).to(device)
-
-    # 3. 生成初始噪声 (Batch, Channels, Length)
-    noisy_data = torch.randn(
-        size=(train_label.shape[0], args.input_size, args.window_size), 
-        device=device
-    )
-    print(f'Sampling logic - Noisy Data Shape: {noisy_data.shape}')
-
-    # 4. 执行采样
-    # [修改点 2] 适配新的采样参数
-    # cfg_scale: 对应以前的 w，控制条件强度。建议 1.0 - 2.0
-    # steps: 采样步数，Rectified Flow 通常 20-50 步足够
-    # method: 'euler' (快速) 或 'heun' (精确)
     
-    cfg_scale = getattr(args, 'w', 1.5) # 如果 args.w 存在则使用，否则默认 1.5
-    sample_steps = 50 # 或者 args.sample_steps
+    # 构造噪声 (Batch, Channels, Length)
+    # cond_labels 如果是 DataLoader 出来的，可能是 (B, L, Cond_Dim)，我们取最后一个时间步或平均
+    if cond_labels.ndim == 3:
+        cond_labels = cond_labels[:, -1, :] # (B, 4)
     
-    # 简单的映射：ddpm -> euler, ddim -> heun，或者直接默认 heun
-    if args.sample_type == 'euler':
-        solve_method = 'euler'
-    elif args.sample_type == 'heun':
-        solve_method = 'heun'
-    else:
-        solve_method = 'heun' # 默认使用 Heun 方法，效果更好
-
-    print(f"Sampling with Method: {solve_method}, Steps: {sample_steps}, CFG Scale: {cfg_scale}")
-
-    with torch.no_grad():
-        cond_tensor = train_label.to(device)
-        
-        # 调用 Sampler 的 forward
-        sample_data = sampler(
-            noise=noisy_data, 
-            labels=cond_tensor, 
-            steps=sample_steps, 
-            cfg_scale=cfg_scale, 
-            method=solve_method
-        )
-        
-        # 转回 CPU Numpy
-        sample_data = sample_data.cpu().numpy() 
-        cond_label = train_label.cpu().numpy()
-
-    # 5. 反归一化 (保持不变)
-    max_val = args.max_normal.reshape(1, -1, 1)
-    min_val = args.min_normal.reshape(1, -1, 1)
-    max_lbl = args.max_label
-    min_lbl = args.min_label
-
-    denorm_data = sample_data * (max_val - min_val) + min_val
-    denorm_label = cond_label * (max_lbl - min_lbl) + min_lbl
-
-    # 6. 保存数据
-    print(f"Saving generated data to {args.syndata_path}")
-    np.savez(args.syndata_path, data=denorm_data, label=denorm_label)
+    n_samples = cond_labels.shape[0]
+    noisy = torch.randn(n_samples, args.input_size, args.window_size).to(device)
     
+    print(f"[SHAPE MONITOR] Sampling Noise: {noisy.shape}, Cond: {cond_labels.shape}")
+    
+    # 采样
+    generated = sampler(noisy, cond_labels.to(device), steps=50, cfg_scale=args.w)
+    generated = generated.cpu().numpy() # (B, C, L)
+    
+    # 反归一化
+    # generated: (B, 21, 30)
+    # std_normal: (21,) -> reshape to (1, 21, 1)
+    std = args.std_normal.reshape(1, -1, 1)
+    mean = args.mean_normal.reshape(1, -1, 1)
+    
+    denorm_data = generated * std + mean
+    # 转回 (B, L, C) 以便查看
+    denorm_data = np.transpose(denorm_data, (0, 2, 1))
+    
+    print(f"Saved generated data to {args.syndata_path} (Shape: {denorm_data.shape})")
+    np.savez(args.syndata_path, data=denorm_data, label=cond_labels.cpu().numpy())
     return denorm_data
-
-def plot_loss_curve(loss_list, model_path):
-    """绘制并保存 Loss 曲线 (保持不变)"""
-    loss_txt_path = model_path.replace('.pth', '_loss.txt')
-    loss_img_path = model_path.replace('.pth', '_loss.png')
-    
-    with open(loss_txt_path, 'w') as f:
-        f.write(str(loss_list))
-    
-    plt.figure(figsize=(10, 5))
-    plt.plot(loss_list, label='Training Loss')
-    plt.xlabel('Epoch')
-    plt.ylabel('Loss')
-    plt.title('Rectified Flow Training Loss Curve') # 更新标题
-    plt.legend()
-    plt.grid(True, alpha=0.3)
-    plt.savefig(loss_img_path)
-    plt.close()
